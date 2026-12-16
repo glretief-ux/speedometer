@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Speed">
+<meta name="theme-color" content="#000000">
+<title>GPS Speedometer</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none}
+html,body{height:100%;background:#000;color:#fff;font-family:-apple-system,system-ui,sans-serif;overflow:hidden}
+body{transition:background .2s}
+body.over{background:#b00020}
+main{height:100dvh;display:flex;flex-direction:column;gap:12px;padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+#status{text-align:center;font-size:17px;color:#bbb;min-height:22px}
+#dial{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:0}
+#speed{font-size:min(48vw,46vh);font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+#unit{font-size:28px;color:#bbb}
+.row{display:flex;gap:10px;align-items:stretch}
+.box{flex:1;background:#1c1c1e;border-radius:14px;padding:10px;text-align:center}
+.box small{display:block;color:#999;font-size:13px}
+.box b{font-size:24px;font-variant-numeric:tabular-nums}
+button{flex:1;background:#2c2c2e;color:#fff;border:0;border-radius:14px;font-size:20px;font-weight:600;min-height:54px;touch-action:manipulation}
+#limitBox{flex:2}
+#start{background:#0a84ff}
+@media (orientation:landscape) and (max-height:500px){
+ main{display:grid;grid-template-columns:1.4fr 1fr;grid-template-rows:auto 1fr auto auto}
+ #dial{grid-column:1;grid-row:1/5}
+ #speed{font-size:min(30vw,62vh)}
+ #status,.row{grid-column:2}
+}
+</style>
+</head>
+<body>
+<main>
+ <div id="status">Tap Start and allow location</div>
+ <div id="dial"><div id="speed">--</div><div id="unit">km/h</div></div>
+ <div class="row">
+  <div class="box"><small>Top speed</small><b id="top">0</b></div>
+  <div class="box"><small>Distance</small><b id="dist">0.0 km</b></div>
+ </div>
+ <div class="row">
+  <button id="minus" aria-label="Lower limit">−</button>
+  <div class="box" id="limitBox"><small>Warn above</small><b id="limit">120</b></div>
+  <button id="plus" aria-label="Raise limit">+</button>
+ </div>
+ <div class="row">
+  <button id="start">Start</button>
+  <button id="units">mph</button>
+  <button id="reset">Reset</button>
+ </div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+let mph=store.get('mph',false), limit=store.get('limit',120);
+let watch=null, last=null, lastFixAt=0, best=0, metres=0, current=null, wasOver=false, audio=null, lock=null;
+const k=()=>mph?2.236936:3.6;
+
+function haversine(a,b){
+ const r=Math.PI/180, dLat=(b.latitude-a.latitude)*r, dLon=(b.longitude-a.longitude)*r;
+ const h=Math.sin(dLat/2)**2+Math.cos(a.latitude*r)*Math.cos(b.latitude*r)*Math.sin(dLon/2)**2;
+ return 12742000*Math.asin(Math.sqrt(h));
+}
+function draw(){
+ const shown=current===null?null:Math.round(current*k());
+ $('speed').textContent=shown===null?'--':shown;
+ $('unit').textContent=mph?'mph':'km/h';
+ $('units').textContent=mph?'km/h':'mph';
+ $('top').textContent=Math.round(best*k());
+ $('dist').textContent=(metres/(mph?1609.344:1000)).toFixed(1)+(mph?' mi':' km');
+ $('limit').textContent=limit;
+ const over=shown!==null&&shown>limit;
+ document.body.classList.toggle('over',over);
+ if(over&&!wasOver)beep();
+ wasOver=over;
+}
+function beep(){
+ if(!audio)return;
+ const o=audio.createOscillator(),g=audio.createGain();
+ o.frequency.value=880;g.gain.value=.3;o.connect(g);g.connect(audio.destination);
+ o.start();o.stop(audio.currentTime+.35);
+}
+function fix(p){
+ const c=p.coords, t=p.timestamp;
+ lastFixAt=Date.now();
+ if(c.accuracy>50){current=null;last=null;$('status').textContent='Weak GPS signal (±'+Math.round(c.accuracy)+' m)';draw();return}
+ let v=c.speed;
+ const dt=last?(t-last.t)/1000:0, d=last?haversine(last.c,c):0;
+ // Fallback when the phone reports no speed
+ if(v===null||v<0||Number.isNaN(v)) v=(dt>=0.5&&dt<5)?d/dt:null;
+ if(v!==null&&v<0.7)v=0; // ignore GPS drift when standing still
+ if(v!==null&&v>0&&dt>0&&dt<10)metres+=v*dt;
+ current=v;
+ if(v!==null&&v>best)best=v;
+ last={c,t};
+ $('status').textContent='GPS live · ±'+Math.round(c.accuracy)+' m';
+ draw();
+}
+function fail(e){
+ current=null;
+ if(e.code===1){stop();$('status').textContent='Location blocked. Allow it in Settings.';}
+ else $('status').textContent='Waiting for GPS…';
+ draw();
+}
+async function keepAwake(){try{lock=await navigator.wakeLock.request('screen')}catch{}}
+function start(){
+ if(!navigator.geolocation){$('status').textContent='No GPS available';return}
+ try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume()}catch{}
+ lastFixAt=Date.now();
+ watch=navigator.geolocation.watchPosition(fix,fail,{enableHighAccuracy:true,maximumAge:0,timeout:10000});
+ $('start').textContent='Stop';$('status').textContent='Waiting for GPS…';
+ keepAwake();
+}
+function stop(){
+ if(watch!==null)navigator.geolocation.clearWatch(watch);
+ watch=null;last=null;current=null;
+ if(lock){lock.release().catch(()=>{});lock=null}
+ $('start').textContent='Start';$('status').textContent='Stopped';draw();
+}
+// Never leave an old speed on screen
+setInterval(()=>{if(watch!==null&&current!==null&&Date.now()-lastFixAt>3000){current=null;last=null;$('status').textContent='GPS signal lost';draw()}},500);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&watch!==null)keepAwake()});
+$('start').onclick=()=>watch===null?start():stop();
+$('reset').onclick=()=>{best=0;metres=0;draw()};
+function step(n){limit=Math.max(10,Math.min(250,limit+n));store.set('limit',limit);draw()}
+$('minus').onclick=()=>step(-10);
+$('plus').onclick=()=>step(10);
+$('units').onclick=()=>{mph=!mph;limit=Math.round((mph?limit/1.609344:limit*1.609344)/10)*10;store.set('mph',mph);store.set('limit',limit);draw()};
+draw();
+</script>
+</body>
+</html>
